@@ -367,6 +367,24 @@ public class StoreChangelogReader implements ChangelogReader {
         }
     }
 
+    private void maybeStartStandbyUpdate(
+            final TopicPartition partition,
+            final ChangelogMetadata metadata
+    ) {
+        if (metadata.stateManager.taskType() != TaskType.STANDBY ||
+                metadata.standbyUpdateState != StandbyUpdateState.NOT_STARTED) {
+            return;
+        }
+
+        standbyUpdateListener.onUpdateStart(
+                partition,
+                metadata.storeMetadata.store().name(),
+                metadata.restoreStartOffset
+        );
+
+        metadata.standbyUpdateState = StandbyUpdateState.UPDATING;
+    }
+
     private void suspendStandbyUpdates(final Collection<TopicPartition> partitions) {
         for (final TopicPartition partition : partitions) {
             final ChangelogMetadata metadata = changelogs.get(partition);
@@ -434,12 +452,7 @@ public class StoreChangelogReader implements ChangelogReader {
 
             switch (metadata.standbyUpdateState) {
                 case NOT_STARTED:
-                    standbyUpdateListener.onUpdateStart(
-                           partition,
-                            storeName,
-                            metadata.restoreStartOffset
-                    );
-                    metadata.standbyUpdateState = StandbyUpdateState.UPDATING;
+                    maybeStartStandbyUpdate(partition, metadata);
 
                 case SUSPENDED:
                     standbyUpdateListener.onUpdateResumed(
@@ -1154,6 +1167,17 @@ public class StoreChangelogReader implements ChangelogReader {
 
         // prepare newly added partitions of the restore consumer by setting their starting position
         prepareChangelogs(tasks, newPartitionsToRestore);
+
+        if (state == ChangelogReaderState.STANDBY_UPDATING) {
+            for (final ChangelogMetadata metadata : newPartitionsToRestore) {
+                if (metadata.stateManager.taskType() == TaskType.STANDBY) {
+                    maybeStartStandbyUpdate(
+                            metadata.storeMetadata.changelogPartition(),
+                            metadata
+                    );
+                }
+            }
+        }
     }
 
     private void addChangelogsToRestoreConsumer(final Set<TopicPartition> partitions) {
