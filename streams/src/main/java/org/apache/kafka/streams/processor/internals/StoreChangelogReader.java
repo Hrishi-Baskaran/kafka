@@ -437,7 +437,7 @@ public class StoreChangelogReader implements ChangelogReader {
                     standbyUpdateListener.onUpdateStart(
                            partition,
                             storeName,
-                            restoreConsumer.position(partition)
+                            metadata.restoreStartOffset
                     );
                     metadata.standbyUpdateState = StandbyUpdateState.UPDATING;
 
@@ -1305,12 +1305,6 @@ public class StoreChangelogReader implements ChangelogReader {
                 final long offsetsToRestore = Math.max(changelogMetadata.restoreEndOffset - startOffset, 0L);
                 task.recordRestoration(time, 0, offsetsToRestore, true);
                 changelogMetadata.restoreStartTimeNs = time.nanoseconds();
-            }  else if (changelogMetadata.stateManager.taskType() == TaskType.STANDBY) {
-                try {
-                    standbyUpdateListener.onUpdateStart(partition, storeName, startOffset);
-                } catch (final Exception e) {
-                    throw new StreamsException("Standby updater listener failed on update start");
-                }
             }
         }
     }
