@@ -453,6 +453,7 @@ public class StoreChangelogReader implements ChangelogReader {
             switch (metadata.standbyUpdateState) {
                 case NOT_STARTED:
                     maybeStartStandbyUpdate(partition, metadata);
+                    break;
 
                 case SUSPENDED:
                     standbyUpdateListener.onUpdateResumed(
@@ -462,6 +463,7 @@ public class StoreChangelogReader implements ChangelogReader {
                             metadata.storeMetadata.lastChangelogOffset()
                     );
                     metadata.standbyUpdateState = StandbyUpdateState.UPDATING;
+                    break;
 
                 case UPDATING:
                     break;
