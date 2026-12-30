@@ -117,6 +117,12 @@ public class StoreChangelogReader implements ChangelogReader {
         }
     }
 
+    private enum StandbyUpdateState {
+        NOT_STARTED,
+        UPDATING,
+        SUSPENDED
+    }
+
     static class ChangelogMetadata {
 
         private final StateStoreMetadata storeMetadata;
@@ -152,6 +158,8 @@ public class StoreChangelogReader implements ChangelogReader {
 
         // the consumer position at which restoration started, so progress can be measured in offset slots
         private long restoreStartOffset;
+
+        private StandbyUpdateState standbyUpdateState = StandbyUpdateState.NOT_STARTED;
 
         private ChangelogMetadata(final StateStoreMetadata storeMetadata, final ProcessorStateManager stateManager) {
             this.changelogState = ChangelogState.REGISTERED;
@@ -398,11 +406,67 @@ public class StoreChangelogReader implements ChangelogReader {
         if (state != ChangelogReaderState.ACTIVE_RESTORING) {
             log.debug("Transiting to restore active tasks: {}", changelogs);
             lastRestoreLogTime = 0L;
-
             // pause all partitions that are for standby tasks from the restore consumer
-            pauseChangelogsFromRestoreConsumer(standbyRestoringChangelogs());
+
+            Set<TopicPartition> targetPartitions = standbyRestoringChangelogs();
+            pauseChangelogsFromRestoreConsumer(targetPartitions);
+            suspendStandbyUpdates(targetPartitions);
 
             state = ChangelogReaderState.ACTIVE_RESTORING;
+        }
+    }
+
+    private void maybeStartStandbyUpdate(
+            final TopicPartition partition,
+            final ChangelogMetadata metadata
+    ) {
+        if (metadata.stateManager.taskType() != TaskType.STANDBY ||
+                metadata.standbyUpdateState != StandbyUpdateState.NOT_STARTED) {
+            return;
+        }
+
+        standbyUpdateListener.onUpdateStart(
+                partition,
+                metadata.storeMetadata.store().name(),
+                metadata.restoreStartOffset
+        );
+
+        metadata.standbyUpdateState = StandbyUpdateState.UPDATING;
+    }
+
+    private void suspendStandbyUpdates(final Collection<TopicPartition> partitions) {
+        for (final TopicPartition partition : partitions) {
+            final ChangelogMetadata metadata = changelogs.get(partition);
+
+            if (metadata == null ||
+                    metadata.stateManager.taskType() != TaskType.STANDBY ||
+                    metadata.standbyUpdateState != StandbyUpdateState.UPDATING) {
+                continue;
+            }
+
+            final StateStoreMetadata storeMetadata = metadata.storeMetadata;
+            final String storeName = storeMetadata.store().name();
+
+            final long storeOffset =
+                    storeMetadata.offset() != null ? storeMetadata.offset() : -1;
+            final long lastChangelogOffset = storeMetadata.lastChangelogOffset() != null ? storeMetadata.lastChangelogOffset() : -1;
+
+            try {
+                standbyUpdateListener.onUpdateSuspended(
+                        partition,
+                        storeName,
+                        storeOffset,
+                        lastChangelogOffset,
+                        StandbyUpdateListener.SuspendReason.ACTIVE_TASK_RESTORATION
+                );
+            } catch (final Exception e) {
+                throw new StreamsException(
+                        "Standby updater listener failed on update suspended",
+                        e
+                );
+            }
+
+            metadata.standbyUpdateState = StandbyUpdateState.SUSPENDED;
         }
     }
 
@@ -428,6 +492,34 @@ public class StoreChangelogReader implements ChangelogReader {
         resumeChangelogsFromRestoreConsumer(standbyRestoringChangelogs());
         // the restore consumer fetches the standby changelogs again, which makes a pending refresh obsolete
         pendingStandbyEndOffsetRefresh = null;
+
+        for (final ChangelogMetadata metadata : changelogs.values()) {
+            if (metadata.stateManager.taskType() != TaskType.STANDBY) {
+                continue;
+            }
+
+            TopicPartition partition = metadata.storeMetadata.changelogPartition();
+            String storeName = metadata.storeMetadata.store().name();
+
+            switch (metadata.standbyUpdateState) {
+                case NOT_STARTED:
+                    maybeStartStandbyUpdate(partition, metadata);
+                    break;
+
+                case SUSPENDED:
+                    standbyUpdateListener.onUpdateResumed(
+                            partition,
+                            storeName,
+                            metadata.storeMetadata.offset(),
+                            metadata.storeMetadata.lastChangelogOffset()
+                    );
+                    metadata.standbyUpdateState = StandbyUpdateState.UPDATING;
+                    break;
+
+                case UPDATING:
+                    break;
+            }
+        }
 
         state = ChangelogReaderState.STANDBY_UPDATING;
     }
@@ -1266,6 +1358,17 @@ public class StoreChangelogReader implements ChangelogReader {
 
         // prepare newly added partitions of the restore consumer by setting their starting position
         prepareChangelogs(tasks, newPartitionsToRestore);
+
+        if (state == ChangelogReaderState.STANDBY_UPDATING) {
+            for (final ChangelogMetadata metadata : newPartitionsToRestore) {
+                if (metadata.stateManager.taskType() == TaskType.STANDBY) {
+                    maybeStartStandbyUpdate(
+                            metadata.storeMetadata.changelogPartition(),
+                            metadata
+                    );
+                }
+            }
+        }
     }
 
     private void addChangelogsToRestoreConsumer(final Set<TopicPartition> partitions) {
@@ -1417,12 +1520,6 @@ public class StoreChangelogReader implements ChangelogReader {
                 final long offsetsToRestore = Math.max(changelogMetadata.restoreEndOffset - startOffset, 0L);
                 task.recordRestoration(time, 0, offsetsToRestore, true);
                 changelogMetadata.restoreStartTimeNs = time.nanoseconds();
-            }  else if (changelogMetadata.stateManager.taskType() == TaskType.STANDBY) {
-                try {
-                    standbyUpdateListener.onUpdateStart(partition, storeName, startOffset);
-                } catch (final Exception e) {
-                    throw new StreamsException("Standby updater listener failed on update start");
-                }
             }
         }
     }

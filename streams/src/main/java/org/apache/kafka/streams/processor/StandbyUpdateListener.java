@@ -63,8 +63,7 @@ public interface StandbyUpdateListener {
      */
     enum SuspendReason {
         /**
-         * The task stopped being updated as a standby or warm-up task, and its state store was closed.
-         * This covers every reason other than a promotion: the task was revoked, or it was assigned to another instance,
+         * The task stopped being updated as a standby or warm-up task, and its state store was closed. * This covers every reason other than a promotion: the task was revoked, or it was assigned to another instance,
          * or this instance is shutting down.
          */
         MIGRATED,
@@ -76,18 +75,30 @@ public interface StandbyUpdateListener {
          * off rather than from the beginning of the changelog.
          * Restoring as an active task is reported through {@link StateRestoreListener}.
          */
-        PROMOTED
+        PROMOTED,
+
+        /**
+         * The task stopped being updated as a standby or warm-up task because the system is prioritizing active tasks
+         * over standby tasks.
+         * The task remains registered, and its state store remains open.
+         * Updating can resume once the system completes restoring active tasks, in which case
+         * {@link StandbyUpdateListener#onUpdateResumed(TopicPartition, String, long, long)} is invoked.
+         */
+        ACTIVE_TASK_RESTORATION
     }
 
     /**
-     * Method called at the very beginning of {@link StateStore} updating.
+     * Method called when a standby or warm-up task begins being updated for the first time.
+     *
+     * <p>This method is not called when a previously suspended task resumes updating.
+     * In that case, {@link #onUpdateResumed(TopicPartition, String, long, long)} is invoked instead.
      *
      * @param topicPartition
      *        the changelog {@link TopicPartition} for this task
      * @param storeName
      *        the name of the store being loaded
      * @param startingOffset
-     *        the offset from which the task begins consuming from the changelog
+     *        the consumer position from which the task begins consuming the changelog
      */
     void onUpdateStart(
         final TopicPartition topicPartition,
@@ -138,6 +149,11 @@ public interface StandbyUpdateListener {
      * In other words, this will always be called before the corresponding
      * {@link StateRestoreListener#onRestoreStart(TopicPartition, String, long, long)} call is made.
      *
+     * <p>If the reason is {@link SuspendReason#ACTIVE_TASK_RESTORATION}, standby updates are temporarily suspended
+     * to allow active tasks to restore their state. The standby task remains registered and its state store remains open.
+     * Updating may resume once active task restoration has completed, in which case
+     * {@link #onUpdateResumed(TopicPartition, String, long, long)} will be invoked.
+     *
      * @param topicPartition
      *        the changelog {@link TopicPartition} for this task
      * @param storeName
@@ -157,4 +173,30 @@ public interface StandbyUpdateListener {
         final long lastChangelogOffset,
         final SuspendReason reason
     );
+
+    /**
+     * Method called when the corresponding standby or warm-up task resumes updating after previously being suspended
+     * due to active task restoration.
+     *
+     * This method is called after {@link StandbyUpdateListener#onUpdateSuspended(TopicPartition, String, long, long, SuspendReason)} is called with
+     * {@link StandbyUpdateListener.SuspendReason#ACTIVE_TASK_RESTORATION}.
+     *
+     * <p>This callback is invoked before the task processes additional changelog records after resuming.
+     *
+     * @param topicPartition
+     *        the changelog {@link TopicPartition} for this task
+     * @param storeName
+     *        the name of the store being loaded
+     * @param storeOffset
+     *        the offset of the last changelog record that was read and put into the store at the time of resumption
+     * @param lastChangelogOffset
+     *        the last offset of the changelog topic partition (its end offset minus one), as known at the time of
+     *        resumption; {@code -1} if the changelog is empty or the offset is unknown
+     */
+    default void onUpdateResumed(
+            TopicPartition topicPartition,
+            String storeName,
+            long storeOffset,
+            long lastChangelogOffset
+    ) {}
 }
